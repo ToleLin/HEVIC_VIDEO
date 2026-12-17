@@ -1,0 +1,53 @@
+name: Build Windows exe
+
+# 每次推送都在 GitHub 的 Windows 電腦上打包 exe、實際執行測試，
+# 完成後可在 Actions 頁面的「Artifacts」下載。
+# 推送 v 開頭的標籤（例如 v1.0.0）時，還會自動建立 Release 並附上 zip。
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write  # 只有推送 v* 標籤、建立 Release 時會用到
+
+jobs:
+  windows-exe:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tools
+        run: python -m pip install --upgrade pip pyinstaller tkinterdnd2 pytest
+
+      - name: Build exe (with ffmpeg) and smoke test it
+        run: python packaging/build_exe.py --smoke-test
+
+      - name: Run test suite on Windows with the bundled ffmpeg
+        shell: pwsh
+        run: |
+          $env:PATH = "$PWD\dist\iPhoneVideoConverter\ffmpeg\bin;$env:PATH"
+          python -m pytest -q
+
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: iPhoneVideoConverter-windows-x64
+          path: dist/iPhoneVideoConverter/
+          if-no-files-found: error
+
+      - name: Create release (v* tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip

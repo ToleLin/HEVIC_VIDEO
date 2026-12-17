@@ -23,6 +23,9 @@ iphone-convert-gui = "iphone_converter.gui:main"
 [tool.setuptools]
 packages = ["iphone_converter"]
 
+[tool.setuptools.package-data]
+iphone_converter = ["assets/*"]
+
 [tool.setuptools.dynamic]
 version = { attr = "iphone_converter.__version__" }
 

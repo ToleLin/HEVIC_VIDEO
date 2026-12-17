@@ -1,0 +1,346 @@
+"""把 iPhone 影片轉檔工具打包成 Windows 執行檔（.exe），並附上 ffmpeg。
+
+在 Windows 的專案資料夾執行（或直接雙擊 build_exe.bat）：
+
+    py -3 -m pip install pyinstaller tkinterdnd2
+    py -3 packaging\\build_exe.py
+
+完成後會得到：
+
+    dist\\iPhoneVideoConverter\\                         整個資料夾就是程式，雙擊 iPhone影片轉檔.exe
+    dist\\iPhoneVideoConverter-<版本>-windows-x64.zip     要分享給別人時傳這個 zip
+
+ffmpeg 會自動下載並放進資料夾，使用的人不需要另外安裝任何東西。
+加上 --smoke-test 會在打包後實際用 exe 轉一支測試影片，確認可以正常運作。
+（在 macOS / Linux 上也能執行，會產生當地的執行檔，主要用來測試打包設定。）
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from iphone_converter import __version__  # noqa: E402
+
+APP_DIR_NAME = "iPhoneVideoConverter"
+GUI_NAME = "iPhone影片轉檔"
+CLI_NAME = "iphone-convert"
+SPEC = ROOT / "packaging" / "iphone_converter.spec"
+BUILD = ROOT / "build"
+DIST = ROOT / "dist"
+IS_WINDOWS = sys.platform.startswith("win")
+EXE_SUFFIX = ".exe" if IS_WINDOWS else ""
+
+# Windows 版 ffmpeg（GPL，含 x264、x265 與 HDR 轉換需要的 zscale）。第一個失敗就試下一個。
+FFMPEG_URLS = (
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+)
+
+USAGE_TEXT = """iPhone 影片轉檔工具 {version}
+
+【開始使用】
+雙擊「{gui}.exe」開啟程式。
+也可以直接把影片或資料夾拖到「{gui}.exe」上，或拖進程式視窗裡。
+轉好的影片預設放在原影片旁邊的「converted」資料夾，原始影片不會被修改。
+
+【命令列（進階）】
+{cli}.exe 影片或資料夾 [-o 輸出資料夾] [-r 1080] [-q small]
+完整說明：{cli}.exe --help
+
+【注意】
+・請保持整個資料夾完整，不要只把 exe 單獨複製出去（_internal 與 ffmpeg 資料夾都是必要的）。
+・第一次執行時 Windows 可能顯示「Windows 已保護您的電腦」，按「其他資訊」→「仍要執行」即可。
+・ffmpeg 資料夾裡的 ffmpeg 依 GPL 授權散布，授權條款見 ffmpeg 資料夾內的 LICENSE，
+  原始碼可在 https://ffmpeg.org/download.html 取得。
+"""
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def platform_tag() -> str:
+    machine = platform.machine().lower()
+    if IS_WINDOWS:
+        return "windows-" + ("x64" if machine in ("amd64", "x86_64") else machine)
+    if sys.platform == "darwin":
+        return "macos-" + machine
+    return "linux-" + machine
+
+
+# ---------------------------------------------------------------- ffmpeg
+
+def _download(url: str, dest: Path) -> None:
+    request = urllib.request.Request(url, headers={"User-Agent": "iphone-video-converter-build"})
+    with urllib.request.urlopen(request, timeout=60) as resp, open(dest, "wb") as out:
+        total = int(resp.headers.get("Content-Length") or 0)
+        done, next_report = 0, 0.0
+        while True:
+            chunk = resp.read(1024 * 256)
+            if not chunk:
+                break
+            out.write(chunk)
+            done += len(chunk)
+            if total and done / total >= next_report:
+                log(f"  下載中… {done / total:4.0%}（{done / 1e6:.0f} / {total / 1e6:.0f} MB）")
+                next_report += 0.2
+
+
+def _extract_ffmpeg(archive: Path, target: Path) -> None:
+    """從 ffmpeg 壓縮檔取出 bin/ffmpeg.exe、bin/ffprobe.exe 與授權檔。"""
+    if target.exists():
+        shutil.rmtree(target)
+    (target / "bin").mkdir(parents=True)
+    with zipfile.ZipFile(archive) as zf:
+        for info in zf.infolist():
+            parts = info.filename.split("/")
+            name = parts[-1]
+            if info.is_dir() or not name:
+                continue
+            if len(parts) >= 2 and parts[-2] == "bin" and name.lower() in ("ffmpeg.exe", "ffprobe.exe"):
+                dest = target / "bin" / name.lower()
+            elif len(parts) == 2 and (name.upper().startswith("LICENSE") or name.upper().startswith("README")):
+                dest = target / name
+            else:
+                continue
+            with zf.open(info) as src, open(dest, "wb") as out:
+                shutil.copyfileobj(src, out)
+    missing = [n for n in ("ffmpeg.exe", "ffprobe.exe") if not (target / "bin" / n).exists()]
+    if missing:
+        raise RuntimeError(f"壓縮檔裡找不到 {', '.join(missing)}")
+
+
+def get_windows_ffmpeg() -> Path:
+    """下載（或使用已快取的）Windows 版 ffmpeg，回傳含 bin/ 的資料夾。"""
+    cache = BUILD / "ffmpeg-cache"
+    target = cache / "ffmpeg"
+    if (target / "bin" / "ffmpeg.exe").exists() and (target / "bin" / "ffprobe.exe").exists():
+        if not ffmpeg_report(target)[1]:
+            log(f"使用已下載的 ffmpeg：{target}")
+            return target
+    cache.mkdir(parents=True, exist_ok=True)
+    errors: List[str] = []
+    for url in FFMPEG_URLS:
+        archive = cache / url.rsplit("/", 1)[-1]
+        log(f"下載 ffmpeg：{url}")
+        try:
+            _download(url, archive)
+            _extract_ffmpeg(archive, target)
+            archive.unlink()
+            version, missing = ffmpeg_report(target)
+            log(f"  {version}")
+            if missing:
+                raise RuntimeError(f"缺少 {', '.join(missing)}")
+            return target
+        except Exception as exc:  # 換下一個來源
+            errors.append(f"{url}：{exc}")
+            log(f"  無法使用：{exc}")
+            shutil.rmtree(target, ignore_errors=True)
+    raise SystemExit("無法下載 ffmpeg：\n" + "\n".join(errors) + "\n可以手動下載後用 --ffmpeg-dir 指定。")
+
+
+def prepare_ffmpeg(args: argparse.Namespace) -> Optional[Path]:
+    """回傳要放進程式資料夾的 ffmpeg 資料夾（含 bin/），不放就回傳 None。"""
+    if args.no_ffmpeg:
+        return None
+    if args.ffmpeg_dir:
+        src = Path(args.ffmpeg_dir).resolve()
+        bin_dir = src / "bin" if (src / "bin").is_dir() else src
+        target = BUILD / "ffmpeg-custom"
+        if target.exists():
+            shutil.rmtree(target)
+        (target / "bin").mkdir(parents=True)
+        for name in ("ffmpeg", "ffprobe"):
+            exe = bin_dir / (name + EXE_SUFFIX)
+            if not exe.is_file():
+                raise SystemExit(f"找不到 {exe}")
+            shutil.copy2(exe, target / "bin" / exe.name)
+        for extra in list(src.glob("LICENSE*")) + list(src.glob("README*")):
+            shutil.copy2(extra, target / extra.name)
+        return target
+    if IS_WINDOWS:
+        return get_windows_ffmpeg()
+    log("注意：非 Windows 環境預設不放入 ffmpeg（會使用系統上安裝的 ffmpeg）。")
+    return None
+
+
+def ffmpeg_report(ffmpeg_dir: Path) -> Tuple[str, List[str]]:
+    """回傳 (版本字串, 缺少的必要功能)。HDR 轉換需要 zscale 與 tonemap，編碼需要 libx264。"""
+    ffmpeg = str(ffmpeg_dir / "bin" / ("ffmpeg" + EXE_SUFFIX))
+
+    def output(*args: str) -> str:
+        return subprocess.run([ffmpeg, "-hide_banner", *args], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", check=True).stdout
+
+    version = output("-version").splitlines()
+    filters, encoders = output("-filters"), output("-encoders")
+    missing = [name for name, text in (("zscale", filters), ("tonemap", filters), ("libx264", encoders))
+               if f" {name} " not in text]
+    return (version[0] if version else "ffmpeg 版本不明"), missing
+
+
+def check_ffmpeg(ffmpeg_dir: Path) -> None:
+    version, missing = ffmpeg_report(ffmpeg_dir)
+    log(f"ffmpeg：{version}")
+    if missing:
+        raise SystemExit(f"這個 ffmpeg 缺少必要功能：{', '.join(missing)}，請改用完整版 ffmpeg。")
+
+
+# ---------------------------------------------------------------- 打包
+
+def run_pyinstaller() -> Path:
+    if importlib.util.find_spec("PyInstaller") is None:
+        raise SystemExit("尚未安裝 PyInstaller，請先執行：py -3 -m pip install pyinstaller tkinterdnd2")
+    if importlib.util.find_spec("tkinterdnd2") is None:
+        log("注意：沒有安裝 tkinterdnd2，打包出來的程式不能把檔案拖進視窗（拖到 exe 上仍可以）。")
+
+    env = dict(os.environ, PYTHONUTF8="1")  # 讓 PyInstaller 的記錄可以顯示中文檔名
+    cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
+           "--distpath", str(DIST), "--workpath", str(BUILD / "pyinstaller"), str(SPEC)]
+    log("執行 PyInstaller…")
+    subprocess.run(cmd, check=True, env=env, cwd=str(ROOT))
+    app_dir = DIST / APP_DIR_NAME
+    for name in (GUI_NAME, CLI_NAME):
+        if not (app_dir / (name + EXE_SUFFIX)).exists():
+            raise SystemExit(f"打包失敗：找不到 {name}{EXE_SUFFIX}")
+    return app_dir
+
+
+def finish_app_dir(app_dir: Path, ffmpeg_dir: Optional[Path]) -> None:
+    if ffmpeg_dir is not None:
+        target = app_dir / "ffmpeg"
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.copytree(ffmpeg_dir, target)
+    text = USAGE_TEXT.format(version=__version__, gui=GUI_NAME, cli=CLI_NAME)
+    with open(app_dir / "使用說明.txt", "w", encoding="utf-8-sig", newline="\r\n") as f:
+        f.write(text)
+
+
+def make_zip(app_dir: Path) -> Path:
+    base = DIST / f"{APP_DIR_NAME}-{__version__}-{platform_tag()}"
+    zip_path = Path(base.as_posix() + ".zip")
+    if zip_path.exists():
+        zip_path.unlink()
+    shutil.make_archive(str(base), "zip", root_dir=str(DIST), base_dir=app_dir.name)
+    return zip_path
+
+
+def folder_size(path: Path) -> int:
+    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+
+# ---------------------------------------------------------------- 打包後自我測試
+
+def smoke_test(app_dir: Path, bundled: bool) -> None:
+    """實際執行打包好的兩個執行檔，轉一支模擬 iPhone HDR 影片。"""
+    log("\n=== 打包後測試 ===")
+    cli = app_dir / (CLI_NAME + EXE_SUFFIX)
+    gui = app_dir / (GUI_NAME + EXE_SUFFIX)
+    ffmpeg_bin = app_dir / "ffmpeg" / "bin"
+    ffmpeg = ffmpeg_bin / ("ffmpeg" + EXE_SUFFIX) if bundled else Path(shutil.which("ffmpeg") or "ffmpeg")
+    ffprobe = ffmpeg_bin / ("ffprobe" + EXE_SUFFIX) if bundled else Path(shutil.which("ffprobe") or "ffprobe")
+    run_kw = dict(capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+
+    out = subprocess.run([str(cli), "--version"], **run_kw)
+    log(f"[1] {CLI_NAME} --version → {out.stdout.strip()}")
+    if out.returncode != 0 or __version__ not in out.stdout:
+        raise SystemExit(f"命令列版無法執行：{out.stdout}{out.stderr}")
+
+    with tempfile.TemporaryDirectory(prefix="iphone-smoke-") as tmp:
+        tmp_path = Path(tmp)
+        src = tmp_path / "影片" / "IMG_0001.MOV"
+        src.parent.mkdir()
+        subprocess.run([
+            str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=2",
+            "-f", "lavfi", "-i", "sine=d=2", "-vf", "format=yuv420p10le",
+            "-c:v", "libx265", "-x265-params",
+            "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:log-level=error",
+            "-tag:v", "hvc1", "-c:a", "aac", "-shortest",
+            "-metadata", "creation_time=2024-05-01T04:34:56Z", "-f", "mov", str(src),
+        ], check=True, **run_kw)
+
+        # 從別的資料夾執行，確認 exe 找的是自己旁邊的 ffmpeg，而不是目前資料夾
+        out = subprocess.run([str(cli), str(src.parent), "-o", str(tmp_path / "out"), "--preset", "ultrafast"],
+                             cwd=str(tmp_path), **run_kw)
+        log(f"[2] {CLI_NAME} 轉檔 → 結束代碼 {out.returncode}")
+        log("    " + out.stdout.strip().replace("\n", "\n    "))
+        result = tmp_path / "out" / "IMG_0001.mp4"
+        if out.returncode != 0 or not result.exists():
+            raise SystemExit(f"命令列版轉檔失敗：\n{out.stdout}\n{out.stderr}")
+        if bundled and str(ffmpeg_bin) not in out.stdout:
+            raise SystemExit("命令列版沒有使用程式資料夾裡的 ffmpeg")
+        probe = subprocess.run([str(ffprobe), "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                "stream=codec_name,pix_fmt,color_transfer", "-of", "csv=p=0", str(result)],
+                               **run_kw).stdout.strip()
+        log(f"    輸出格式：{probe}")
+        if probe != "h264,yuv420p,bt709":
+            raise SystemExit(f"輸出格式不正確：{probe}")
+
+        if not IS_WINDOWS and not os.environ.get("DISPLAY"):
+            log("[3] 沒有螢幕（DISPLAY），略過視窗版測試")
+        else:
+            report = tmp_path / "gui_report.txt"
+            env = dict(os.environ, IPHONE_CONVERTER_SMOKE_TEST=str(report))
+            started = time.monotonic()
+            subprocess.run([str(gui), str(src)], env=env, cwd=str(tmp_path), timeout=120)
+            text = report.read_text(encoding="utf-8") if report.exists() else ""
+            log(f"[3] {GUI_NAME} 視窗版（{time.monotonic() - started:.1f} 秒）→")
+            log("    " + text.strip().replace("\n", "\n    "))
+            expected = ["can_tonemap=True", "items=1", "info=HEVC"]
+            if bundled:
+                expected.append(f"ffmpeg={ffmpeg_bin}")
+            problems = [e for e in expected if e not in text]
+            if problems:
+                raise SystemExit(f"視窗版自我檢查失敗，缺少：{problems}")
+    log("打包後測試全部通過")
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv: Optional[List[str]] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")  # type: ignore[union-attr]
+        except (AttributeError, ValueError):
+            pass
+    parser = argparse.ArgumentParser(description="把 iPhone 影片轉檔工具打包成執行檔（含 ffmpeg）")
+    parser.add_argument("--ffmpeg-dir", help="使用這個資料夾裡的 ffmpeg / ffprobe，不自動下載")
+    parser.add_argument("--no-ffmpeg", action="store_true", help="不要放入 ffmpeg（使用者需自行安裝）")
+    parser.add_argument("--smoke-test", action="store_true", help="打包後實際執行 exe 轉一支測試影片")
+    args = parser.parse_args(argv)
+
+    log(f"iPhone 影片轉檔工具 {__version__}：打包 {platform_tag()} 版本")
+    ffmpeg_dir = prepare_ffmpeg(args)
+    if ffmpeg_dir is not None:
+        check_ffmpeg(ffmpeg_dir)
+    app_dir = run_pyinstaller()
+    finish_app_dir(app_dir, ffmpeg_dir)
+    zip_path = make_zip(app_dir)
+    if args.smoke_test:
+        smoke_test(app_dir, bundled=ffmpeg_dir is not None)
+
+    log("\n完成！")
+    log(f"  程式資料夾：{app_dir}（{folder_size(app_dir) / 1e6:.0f} MB）")
+    log(f"  分享用 zip：{zip_path}（{zip_path.stat().st_size / 1e6:.0f} MB）")
+    log(f"  執行：雙擊 {GUI_NAME}{EXE_SUFFIX}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

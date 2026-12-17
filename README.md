@@ -26,7 +26,28 @@ iPhone 預設用「高效率」格式錄影（HEVC），iPhone 12 之後還會�
 | 安全性 | 原始檔完全不動；轉檔中途取消或失敗不會留下壞掉的檔案 |
 | 批次 | 可一次加入多支影片或整個資料夾（含子資料夾）；已轉好的會自動略過 |
 
-## 安裝
+## Windows 免安裝版（exe）
+
+不想安裝 Python 和 ffmpeg 的話，直接下載打包好的版本：
+
+1. 到 GitHub 專案頁面的 **Actions** 分頁，點最新一次成功（綠色勾勾）的「Build Windows exe」。
+   如果專案有發佈 **Releases**，也可以直接在 Releases 下載 `iPhoneVideoConverter-版本-windows-x64.zip`。
+2. 在頁面下方「Artifacts」下載 `iPhoneVideoConverter-windows-x64`（需要登入 GitHub）。
+3. 解壓縮後，雙擊 **`iPhone影片轉檔.exe`** 就能使用（ffmpeg 已經包在裡面）。
+
+```
+iPhoneVideoConverter\
+  iPhone影片轉檔.exe    ← 雙擊開啟視窗版；也可以把影片拖到它上面
+  iphone-convert.exe    ← 命令列版（參數同下方「命令列」）
+  _internal\            ← 程式需要的檔案
+  ffmpeg\               ← 內建的 ffmpeg
+  使用說明.txt
+```
+
+- 請保持整個資料夾完整，不要只把 exe 單獨複製出去。
+- 第一次執行時 Windows 可能出現「Windows 已保護您的電腦」（因為這個 exe 沒有數位簽章），按「其他資訊」→「仍要執行」即可。
+
+## 安裝（用 Python 執行）
 
 需要兩樣東西：**Python 3.9 以上** 和 **ffmpeg**。本程式本身不需要安裝其他套件。
 
@@ -129,11 +150,36 @@ python -m pytest
 
 測試會用 ffmpeg 自動產生模擬 iPhone 的小影片（HDR、直拍、含 GPS 等資訊），驗證轉檔結果、拍攝資訊、HDR 顏色、取消與錯誤處理。
 
+### 自己打包 exe
+
+在 Windows 上雙擊 **`build_exe.bat`**，或在命令提示字元執行：
+
+```bash
+py -3 -m pip install pyinstaller tkinterdnd2
+```
+
+```bash
+py -3 packaging\build_exe.py --smoke-test
+```
+
+它會自動下載 ffmpeg、用 PyInstaller 打包、實際用 exe 轉一支測試影片確認能用，最後產生：
+
+- `dist\iPhoneVideoConverter\`：程式資料夾
+- `dist\iPhoneVideoConverter-版本-windows-x64.zip`：要分享給別人時傳這個
+
+參數：`--ffmpeg-dir 資料夾` 使用自己準備的 ffmpeg（不自動下載）；`--no-ffmpeg` 不放入 ffmpeg。
+
+GitHub 上每次推送都會由 `.github/workflows/build-exe.yml` 在 Windows 環境自動打包、測試並上傳 exe；推送 `v` 開頭的標籤（例如 `v1.0.0`）會自動建立 Release。
+
+### 專案結構
+
 ```
 iphone_converter/
   core.py   找 ffmpeg、讀取影片資訊、組 ffmpeg 指令、執行與進度回報
   cli.py    命令列介面
   gui.py    視窗介面（tkinter）
+  assets/   程式圖示
+packaging/  打包 exe 用的腳本與 PyInstaller 設定
 tests/      自動測試
-start_gui.pyw / start_gui.command / convert.bat   各平台的啟動方式
+start_gui.pyw / start_gui.command / convert.bat / build_exe.bat   各平台的啟動與打包方式
 ```

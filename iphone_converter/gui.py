@@ -40,6 +40,9 @@ from .core import (
 )
 
 APP_TITLE = "iPhone 影片轉檔工具"
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+# 自動建置用：設定這個環境變數（值為報告檔路徑）時，視窗開啟後會自我檢查並自動關閉
+SMOKE_TEST_ENV = "IPHONE_CONVERTER_SMOKE_TEST"
 
 MODE_CHOICES = [
     ("h264", "轉成 H.264 MP4（建議：任何電腦、手機、電視、網站都能播放）"),
@@ -583,9 +586,41 @@ def main(paths: Sequence[str] = (), ffmpeg: Optional[str] = None) -> int:
             pass
     root, dnd_files = _make_root()
     setup_style(root)
-    App(root, paths, ffmpeg=ffmpeg, dnd_files=dnd_files)
+    set_window_icon(root)
+    app = App(root, paths, ffmpeg=ffmpeg, dnd_files=dnd_files)
+    report = os.environ.get(SMOKE_TEST_ENV)
+    if report:
+        root.after(3000, lambda: _finish_smoke_test(app, Path(report)))
     root.mainloop()
     return 0
+
+
+def set_window_icon(root: tk.Tk) -> None:
+    try:
+        ico, png = ASSETS_DIR / "icon.ico", ASSETS_DIR / "icon.png"
+        if sys.platform.startswith("win") and ico.exists():
+            root.iconbitmap(default=str(ico))
+        elif png.exists():
+            image = tk.PhotoImage(file=str(png))
+            root.iconphoto(True, image)
+            root._app_icon = image  # type: ignore[attr-defined]  # 保留參照，避免圖示被回收
+    except tk.TclError:
+        pass
+
+
+def _finish_smoke_test(app: App, report: Path) -> None:
+    """寫出自我檢查結果（視窗能開、找得到 ffmpeg、能讀影片資訊），然後關閉視窗。"""
+    tools = app.tools
+    lines = [
+        f"version={__version__}",
+        f"ffmpeg={tools.ffmpeg if tools else ''}",
+        f"can_tonemap={bool(tools and tools.can_tonemap)}",
+        f"drag_and_drop={app.dnd_enabled}",
+        f"items={len(app.items)}",
+    ]
+    lines += [f"info={app.tree.set(iid, 'info')}" for iid in app.tree.get_children()]
+    report.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    app._destroy()
 
 
 def setup_style(root: tk.Tk) -> None:
