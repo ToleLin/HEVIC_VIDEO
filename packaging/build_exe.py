@@ -69,8 +69,30 @@ USAGE_TEXT = """iPhone 影片轉檔工具 {version}
 """
 
 
+SUMMARY: List[str] = []  # 重點結果，最後顯示在 GitHub Actions 的執行頁面
+
+
 def log(msg: str) -> None:
     print(msg, flush=True)
+
+
+def note(msg: str) -> None:
+    """顯示並記錄為重點結果。"""
+    log(msg)
+    SUMMARY.append(msg.strip())
+
+
+def publish_summary(ok: bool) -> None:
+    """在 GitHub Actions 上執行時，把重點結果寫到執行頁面的摘要與註記。"""
+    if not os.environ.get("GITHUB_ACTIONS") or not SUMMARY:
+        return
+    title = "打包成功" if ok else "打包失敗"
+    summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_file:
+        with open(summary_file, "a", encoding="utf-8") as f:
+            f.write(f"### {title}\n\n```\n" + "\n".join(SUMMARY) + "\n```\n")
+    message = "\n".join(SUMMARY).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    print(f"::{'notice' if ok else 'error'} title={title}::{message}", flush=True)
 
 
 def platform_tag() -> str:
@@ -131,6 +153,7 @@ def get_windows_ffmpeg() -> Path:
     if (target / "bin" / "ffmpeg.exe").exists() and (target / "bin" / "ffprobe.exe").exists():
         if not ffmpeg_report(target)[1]:
             log(f"使用已下載的 ffmpeg：{target}")
+            note(f"ffmpeg 版本：{ffmpeg_report(target)[0]}")
             return target
     cache.mkdir(parents=True, exist_ok=True)
     errors: List[str] = []
@@ -142,7 +165,8 @@ def get_windows_ffmpeg() -> Path:
             _extract_ffmpeg(archive, target)
             archive.unlink()
             version, missing = ffmpeg_report(target)
-            log(f"  {version}")
+            note(f"ffmpeg 來源：{url}")
+            note(f"ffmpeg 版本：{version}")
             if missing:
                 raise RuntimeError(f"缺少 {', '.join(missing)}")
             return target
@@ -195,7 +219,7 @@ def ffmpeg_report(ffmpeg_dir: Path) -> Tuple[str, List[str]]:
 
 def check_ffmpeg(ffmpeg_dir: Path) -> None:
     version, missing = ffmpeg_report(ffmpeg_dir)
-    log(f"ffmpeg：{version}")
+    note(f"ffmpeg 版本：{version}")
     if missing:
         raise SystemExit(f"這個 ffmpeg 缺少必要功能：{', '.join(missing)}，請改用完整版 ffmpeg。")
 
@@ -257,7 +281,7 @@ def smoke_test(app_dir: Path, bundled: bool) -> None:
     run_kw = dict(capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
 
     out = subprocess.run([str(cli), "--version"], **run_kw)
-    log(f"[1] {CLI_NAME} --version → {out.stdout.strip()}")
+    note(f"[1] {CLI_NAME} --version → {out.stdout.strip()}")
     if out.returncode != 0 or __version__ not in out.stdout:
         raise SystemExit(f"命令列版無法執行：{out.stdout}{out.stderr}")
 
@@ -278,7 +302,7 @@ def smoke_test(app_dir: Path, bundled: bool) -> None:
         # 從別的資料夾執行，確認 exe 找的是自己旁邊的 ffmpeg，而不是目前資料夾
         out = subprocess.run([str(cli), str(src.parent), "-o", str(tmp_path / "out"), "--preset", "ultrafast"],
                              cwd=str(tmp_path), **run_kw)
-        log(f"[2] {CLI_NAME} 轉檔 → 結束代碼 {out.returncode}")
+        note(f"[2] {CLI_NAME} 轉檔 → 結束代碼 {out.returncode}")
         log("    " + out.stdout.strip().replace("\n", "\n    "))
         result = tmp_path / "out" / "IMG_0001.mp4"
         if out.returncode != 0 or not result.exists():
@@ -288,7 +312,7 @@ def smoke_test(app_dir: Path, bundled: bool) -> None:
         probe = subprocess.run([str(ffprobe), "-v", "error", "-select_streams", "v:0", "-show_entries",
                                 "stream=codec_name,pix_fmt,color_transfer", "-of", "csv=p=0", str(result)],
                                **run_kw).stdout.strip()
-        log(f"    輸出格式：{probe}")
+        note(f"    輸出格式：{probe}")
         if probe != "h264,yuv420p,bt709":
             raise SystemExit(f"輸出格式不正確：{probe}")
 
@@ -300,15 +324,16 @@ def smoke_test(app_dir: Path, bundled: bool) -> None:
             started = time.monotonic()
             subprocess.run([str(gui), str(src)], env=env, cwd=str(tmp_path), timeout=120)
             text = report.read_text(encoding="utf-8") if report.exists() else ""
-            log(f"[3] {GUI_NAME} 視窗版（{time.monotonic() - started:.1f} 秒）→")
-            log("    " + text.strip().replace("\n", "\n    "))
+            note(f"[3] {GUI_NAME} 視窗版（{time.monotonic() - started:.1f} 秒）→")
+            for line in text.strip().splitlines():
+                note("    " + line)
             expected = ["can_tonemap=True", "items=1", "info=HEVC"]
             if bundled:
                 expected.append(f"ffmpeg={ffmpeg_bin}")
             problems = [e for e in expected if e not in text]
             if problems:
                 raise SystemExit(f"視窗版自我檢查失敗，缺少：{problems}")
-    log("打包後測試全部通過")
+    note("打包後測試全部通過")
 
 
 # ---------------------------------------------------------------- main
@@ -336,11 +361,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         smoke_test(app_dir, bundled=ffmpeg_dir is not None)
 
     log("\n完成！")
-    log(f"  程式資料夾：{app_dir}（{folder_size(app_dir) / 1e6:.0f} MB）")
-    log(f"  分享用 zip：{zip_path}（{zip_path.stat().st_size / 1e6:.0f} MB）")
+    note(f"程式資料夾：{app_dir}（{folder_size(app_dir) / 1e6:.0f} MB）")
+    note(f"分享用 zip：{zip_path.name}（{zip_path.stat().st_size / 1e6:.0f} MB）")
     log(f"  執行：雙擊 {GUI_NAME}{EXE_SUFFIX}")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        code = main()
+    except BaseException as exc:
+        if isinstance(exc, SystemExit) and exc.code in (0, None):
+            raise
+        SUMMARY.append(f"錯誤：{exc}")
+        publish_summary(ok=False)
+        raise
+    publish_summary(ok=True)
+    sys.exit(code)
