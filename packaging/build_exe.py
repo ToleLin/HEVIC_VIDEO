@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -44,10 +46,14 @@ DIST = ROOT / "dist"
 IS_WINDOWS = sys.platform.startswith("win")
 EXE_SUFFIX = ".exe" if IS_WINDOWS else ""
 
-# Windows 版 ffmpeg（GPL，含 x264、x265 與 HDR 轉換需要的 zscale）。第一個失敗就試下一個。
-FFMPEG_URLS = (
+# Windows 版 ffmpeg（GPL，含 x264、x265 與 HDR 轉換需要的 zscale）。依序嘗試，第一個能用的就採用：
+#   1. BtbN 的最新「穩定版」shared 版本（ffmpeg 與 ffprobe 共用 DLL，體積約為 static 版的一半）
+#   2. gyan.dev 的 release essentials
+#   3. BtbN 的開發版（master）shared 版本
+BTBN_RELEASE_API = "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest"
+FALLBACK_FFMPEG_URLS = (
     "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip",
 )
 
 USAGE_TEXT = """iPhone 影片轉檔工具 {version}
@@ -122,8 +128,38 @@ def _download(url: str, dest: Path) -> None:
                 next_report += 0.2
 
 
+def _btbn_release_url() -> str:
+    """從 GitHub 查出 BtbN 最新穩定版（例如 n8.0）的 win64 GPL shared 下載網址。"""
+    headers = {"User-Agent": "iphone-video-converter-build", "Accept": "application/vnd.github+json"}
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:  # 在 GitHub Actions 上避免 API 次數限制
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(BTBN_RELEASE_API, headers=headers)
+    with urllib.request.urlopen(request, timeout=30) as resp:
+        assets = json.load(resp).get("assets", [])
+    best: Optional[Tuple[Tuple[int, int], str]] = None
+    for asset in assets:
+        m = re.fullmatch(r"ffmpeg-n(\d+)\.(\d+)-latest-win64-gpl-shared-\d+\.\d+\.zip", asset.get("name", ""))
+        if m:
+            version = (int(m.group(1)), int(m.group(2)))
+            if best is None or version > best[0]:
+                best = (version, asset["browser_download_url"])
+    if best is None:
+        raise RuntimeError("清單裡找不到穩定版的 win64-gpl-shared 檔案")
+    return best[1]
+
+
+def ffmpeg_sources() -> List[str]:
+    urls: List[str] = []
+    try:
+        urls.append(_btbn_release_url())
+    except Exception as exc:
+        log(f"無法取得 BtbN 穩定版清單（{exc}），改用備用來源")
+    return urls + list(FALLBACK_FFMPEG_URLS)
+
+
 def _extract_ffmpeg(archive: Path, target: Path) -> None:
-    """從 ffmpeg 壓縮檔取出 bin/ffmpeg.exe、bin/ffprobe.exe 與授權檔。"""
+    """從 ffmpeg 壓縮檔取出 bin/ffmpeg.exe、bin/ffprobe.exe、shared 版的 DLL 與授權檔。"""
     if target.exists():
         shutil.rmtree(target)
     (target / "bin").mkdir(parents=True)
@@ -133,8 +169,11 @@ def _extract_ffmpeg(archive: Path, target: Path) -> None:
             name = parts[-1]
             if info.is_dir() or not name:
                 continue
-            if len(parts) >= 2 and parts[-2] == "bin" and name.lower() in ("ffmpeg.exe", "ffprobe.exe"):
+            in_bin = len(parts) >= 2 and parts[-2] == "bin"
+            if in_bin and name.lower() in ("ffmpeg.exe", "ffprobe.exe"):
                 dest = target / "bin" / name.lower()
+            elif in_bin and name.lower().endswith(".dll"):
+                dest = target / "bin" / name
             elif len(parts) == 2 and (name.upper().startswith("LICENSE") or name.upper().startswith("README")):
                 dest = target / name
             else:
@@ -157,7 +196,7 @@ def get_windows_ffmpeg() -> Path:
             return target
     cache.mkdir(parents=True, exist_ok=True)
     errors: List[str] = []
-    for url in FFMPEG_URLS:
+    for url in ffmpeg_sources():
         archive = cache / url.rsplit("/", 1)[-1]
         log(f"下載 ffmpeg：{url}")
         try:
@@ -172,7 +211,7 @@ def get_windows_ffmpeg() -> Path:
             return target
         except Exception as exc:  # 換下一個來源
             errors.append(f"{url}：{exc}")
-            log(f"  無法使用：{exc}")
+            note(f"ffmpeg 來源無法使用：{url}（{exc}）")
             shutil.rmtree(target, ignore_errors=True)
     raise SystemExit("無法下載 ffmpeg：\n" + "\n".join(errors) + "\n可以手動下載後用 --ffmpeg-dir 指定。")
 
@@ -193,8 +232,12 @@ def prepare_ffmpeg(args: argparse.Namespace) -> Optional[Path]:
             if not exe.is_file():
                 raise SystemExit(f"找不到 {exe}")
             shutil.copy2(exe, target / "bin" / exe.name)
+        if IS_WINDOWS:  # shared 版 ffmpeg 需要旁邊的 DLL
+            for dll in bin_dir.glob("*.dll"):
+                shutil.copy2(dll, target / "bin" / dll.name)
         for extra in list(src.glob("LICENSE*")) + list(src.glob("README*")):
             shutil.copy2(extra, target / extra.name)
+        check_ffmpeg(target)
         return target
     if IS_WINDOWS:
         return get_windows_ffmpeg()
@@ -250,6 +293,7 @@ def finish_app_dir(app_dir: Path, ffmpeg_dir: Optional[Path]) -> None:
         if target.exists():
             shutil.rmtree(target)
         shutil.copytree(ffmpeg_dir, target)
+        note(f"ffmpeg 大小：{folder_size(target) / 1e6:.0f} MB")
     text = USAGE_TEXT.format(version=__version__, gui=GUI_NAME, cli=CLI_NAME)
     with open(app_dir / "使用說明.txt", "w", encoding="utf-8-sig", newline="\r\n") as f:
         f.write(text)
@@ -352,8 +396,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     log(f"iPhone 影片轉檔工具 {__version__}：打包 {platform_tag()} 版本")
     ffmpeg_dir = prepare_ffmpeg(args)
-    if ffmpeg_dir is not None:
-        check_ffmpeg(ffmpeg_dir)
     app_dir = run_pyinstaller()
     finish_app_dir(app_dir, ffmpeg_dir)
     zip_path = make_zip(app_dir)
