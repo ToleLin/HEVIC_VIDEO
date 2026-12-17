@@ -27,6 +27,16 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Check tag matches program version (v* tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version=$(python -c "import iphone_converter; print(iphone_converter.__version__)")
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::標籤 ${GITHUB_REF_NAME} 和程式版本 ${version} 不一致（請改 iphone_converter/__init__.py）"
+            exit 1
+          fi
+
       - name: Install build tools
         run: python -m pip install --upgrade pip pyinstaller tkinterdnd2 pytest
 
@@ -52,4 +62,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: iPhone 影片轉檔工具 ${{ github.ref_name }}
+          body_path: packaging/release_notes.md
           files: dist/*.zip
+          fail_on_unmatched_files: true
