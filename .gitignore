@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+.venv/
+
+# 轉檔輸出與暫存檔
+converted/
+*.part
+
+# 放在程式資料夾裡的 ffmpeg（Windows 使用者自己下載的）
+ffmpeg/
