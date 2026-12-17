@@ -2,14 +2,22 @@ name: Build Windows exe
 
 # 每次推送都在 GitHub 的 Windows 電腦上打包 exe、實際執行測試，
 # 完成後可在 Actions 頁面的「Artifacts」下載。
-# 推送 v 開頭的標籤（例如 v1.0.0）時，還會自動建立 Release 並附上 zip。
+# 推送 v 開頭的標籤（例如 v1.0.0），或在 GitHub 上發佈 Release 時，
+# 會把 zip 附加到該版本的 Release。
 
 on:
   push:
     branches: ["**"]
     tags: ["v*"]
   pull_request:
+  release:
+    types: [published]
   workflow_dispatch:
+
+# 同一個標籤同時觸發「推送標籤」與「發佈 Release」時，依序執行而不是同時上傳
+concurrency:
+  group: build-exe-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write  # 只有推送 v* 標籤、建立 Release 時會用到
