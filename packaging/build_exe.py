@@ -18,6 +18,7 @@ ffmpeg（轉檔用）與 libmpv（播放用）會自動下載並放進資料夾�
 from __future__ import annotations
 
 import argparse
+import gc
 import importlib.util
 import json
 import os
@@ -249,8 +250,10 @@ def _extract_from_7z(archive: Path, member: str, dest_dir: Path) -> Path:
                 if not names:
                     raise RuntimeError(f"壓縮檔裡沒有 {member}")
                 z.extract(path=tmp, targets=names[:1])
+            note("libmpv 解壓縮：py7zr")
         except Exception as exc:
             errors.append(f"py7zr：{exc}")
+            gc.collect()  # py7zr 開檔失敗時可能留著檔案代碼，Windows 上會擋住後續的刪除
             seven = shutil.which("7z") or shutil.which("7za")
             default = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "7-Zip" / "7z.exe"
             if not seven and default.exists():
@@ -259,6 +262,7 @@ def _extract_from_7z(archive: Path, member: str, dest_dir: Path) -> Path:
                 raise RuntimeError("無法解壓縮 .7z（" + "；".join(errors) + "），請安裝 py7zr 或 7-Zip")
             subprocess.run([seven, "e", str(archive), f"-o{tmp}", member, "-r", "-y"],
                            check=True, capture_output=True)
+            note(f"libmpv 解壓縮：7-Zip（py7zr 無法使用：{exc}）")
         found = [p for p in Path(tmp).rglob("*") if p.name.lower() == member.lower()]
         if not found:
             raise RuntimeError(f"解壓縮後找不到 {member}")
@@ -289,7 +293,10 @@ def get_windows_mpv() -> Path:
             if target.exists():
                 shutil.rmtree(target)
             dll = _extract_from_7z(archive, MPV_DLL, target)
-            archive.unlink()
+            try:  # 刪不掉只是多佔一點空間，不影響打包結果
+                archive.unlink()
+            except OSError:
+                pass
             note(f"libmpv 來源：{url}")
             note(f"libmpv 大小：{dll.stat().st_size / 1e6:.0f} MB")
             return target
