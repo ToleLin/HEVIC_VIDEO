@@ -5,12 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "iphone-video-converter"
 dynamic = ["version"]
-description = "把 iPhone 拍的 HEVC / HDR 影片轉成到處都能播放的 H.264 MP4"
+description = "iPhone 影片播放器與轉檔工具：直接播放 HEVC / HDR 影片，或轉成到處都能播放的 H.264 MP4"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = []
 
 [project.optional-dependencies]
+player = ["mpv"]
 dnd = ["tkinterdnd2"]
 test = ["pytest"]
 
@@ -19,6 +20,7 @@ iphone-convert = "iphone_converter.cli:main"
 
 [project.gui-scripts]
 iphone-convert-gui = "iphone_converter.gui:main"
+iphone-player = "iphone_converter.player:main"
 
 [tool.setuptools]
 packages = ["iphone_converter"]

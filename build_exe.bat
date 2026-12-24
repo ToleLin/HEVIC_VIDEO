@@ -6,7 +6,7 @@ cd /d "%~dp0"
 set "PY=python"
 where py >nul 2>nul && set "PY=py -3"
 
-%PY% -m pip install --upgrade pyinstaller tkinterdnd2
+%PY% -m pip install --upgrade pyinstaller tkinterdnd2 mpv py7zr
 if errorlevel 1 goto :fail
 
 %PY% packaging\build_exe.py --smoke-test %*

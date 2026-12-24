@@ -370,12 +370,13 @@ class Job:
     output: Path
 
 
-def is_video_file(path: Path) -> bool:
+def is_video_file(path: Path, extensions: Sequence[str] = VIDEO_EXTENSIONS) -> bool:
     # 開頭是 "." 的（例如 macOS 在隨身碟上產生的 ._IMG_0001.MOV）不是真的影片
-    return path.suffix.lower() in VIDEO_EXTENSIONS and not path.name.startswith(".")
+    return path.suffix.lower() in extensions and not path.name.startswith(".")
 
 
-def _scan_dir(base: Path, recursive: bool, skip_dir: Optional[Path]) -> Iterator[Path]:
+def _scan_dir(base: Path, recursive: bool, skip_dir: Optional[Path],
+              extensions: Sequence[str] = VIDEO_EXTENSIONS) -> Iterator[Path]:
     for root, dirs, files in os.walk(base):
         root_path = Path(root)
         dirs[:] = sorted(
@@ -386,7 +387,7 @@ def _scan_dir(base: Path, recursive: bool, skip_dir: Optional[Path]) -> Iterator
         )
         for name in sorted(files):
             f = root_path / name
-            if is_video_file(f):
+            if is_video_file(f, extensions):
                 yield f
         if not recursive:
             break
@@ -396,6 +397,7 @@ def expand_inputs(
     inputs: Iterable[PathLike],
     recursive: bool = True,
     output_dir: Optional[PathLike] = None,
+    extensions: Sequence[str] = VIDEO_EXTENSIONS,
 ) -> Tuple[List[Tuple[Path, Optional[Path]]], List[str]]:
     """把使用者給的檔案 / 資料夾展開成影片清單。
 
@@ -418,13 +420,13 @@ def expand_inputs(
         if p.is_dir():
             base = p.resolve()
             found = False
-            for f in _scan_dir(base, recursive, skip_dir):
+            for f in _scan_dir(base, recursive, skip_dir, extensions):
                 add(f, base)
                 found = True
             if not found:
                 warnings.append(f"資料夾裡沒有找到影片：{p}")
         elif p.is_file():
-            if is_video_file(p):
+            if is_video_file(p, extensions):
                 add(p.resolve(), None)
             else:
                 warnings.append(f"略過（不支援的檔案類型）：{p.name}")

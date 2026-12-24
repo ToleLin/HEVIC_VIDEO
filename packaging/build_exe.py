@@ -1,17 +1,17 @@
-"""把 iPhone 影片轉檔工具打包成 Windows 執行檔（.exe），並附上 ffmpeg。
+"""把 iPhone 影片播放器與轉檔工具打包成 Windows 執行檔（.exe），並附上 ffmpeg 與 mpv 播放核心。
 
 在 Windows 的專案資料夾執行（或直接雙擊 build_exe.bat）：
 
-    py -3 -m pip install pyinstaller tkinterdnd2
+    py -3 -m pip install pyinstaller tkinterdnd2 mpv py7zr
     py -3 packaging\\build_exe.py
 
 完成後會得到：
 
-    dist\\iPhoneVideoConverter\\                         整個資料夾就是程式，雙擊 iPhone影片轉檔.exe
+    dist\\iPhoneVideoConverter\\                         整個資料夾就是程式，雙擊 iPhone影片播放器.exe
     dist\\iPhoneVideoConverter-<版本>-windows-x64.zip     要分享給別人時傳這個 zip
 
-ffmpeg 會自動下載並放進資料夾，使用的人不需要另外安裝任何東西。
-加上 --smoke-test 會在打包後實際用 exe 轉一支測試影片，確認可以正常運作。
+ffmpeg（轉檔用）與 libmpv（播放用）會自動下載並放進資料夾，使用的人不需要另外安裝任何東西。
+加上 --smoke-test 會在打包後實際用 exe 播放並轉一支測試影片，確認可以正常運作。
 （在 macOS / Linux 上也能執行，會產生當地的執行檔，主要用來測試打包設定。）
 """
 
@@ -38,6 +38,7 @@ sys.path.insert(0, str(ROOT))
 from iphone_converter import __version__  # noqa: E402
 
 APP_DIR_NAME = "iPhoneVideoConverter"
+PLAYER_NAME = "iPhone影片播放器"
 GUI_NAME = "iPhone影片轉檔"
 CLI_NAME = "iphone-convert"
 SPEC = ROOT / "packaging" / "iphone_converter.spec"
@@ -56,11 +57,25 @@ FALLBACK_FFMPEG_URLS = (
     "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip",
 )
 
-USAGE_TEXT = """iPhone 影片轉檔工具 {version}
+# Windows 版 libmpv（播放核心，內含 libmpv-2.dll 的開發套件）。依序嘗試這些常用的自動建置版本。
+MPV_RELEASE_APIS = (
+    "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest",
+    "https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest",
+)
+MPV_ASSET_PATTERN = r"mpv-dev-x86_64-\d{8}-git-[0-9a-f]+\.7z"
+MPV_DLL = "libmpv-2.dll"
 
-【開始使用】
-雙擊「{gui}.exe」開啟程式。
-也可以直接把影片或資料夾拖到「{gui}.exe」上，或拖進程式視窗裡。
+USAGE_TEXT = """iPhone 影片播放器與轉檔工具 {version}
+
+【播放影片】
+雙擊「{player}.exe」，按「開啟影片」或直接把影片拖進視窗就能播放，不用轉檔。
+支援 iPhone 的 HEVC (H.265)、杜比視界 / HDR、直拍影片。
+也可以在 .MOV 檔按右鍵 →「開啟檔案」→ 選擇其他應用程式 → 選「{player}.exe」，以後雙擊影片就會用它播放。
+快捷鍵：空白鍵 播放/暫停、← → 倒退/快轉 5 秒、↑ ↓ 音量、F 全螢幕、Esc 離開全螢幕、N / P 下一部 / 上一部、
+        M 靜音、, . 逐格倒退 / 前進。滑鼠：在畫面上點一下暫停、點兩下全螢幕、滾輪調音量。
+
+【轉成 MP4】
+在播放器按「轉成 MP4…」，或雙擊「{gui}.exe」開啟轉檔視窗。
 轉好的影片預設放在原影片旁邊的「converted」資料夾，原始影片不會被修改。
 
 【命令列（進階）】
@@ -68,10 +83,11 @@ USAGE_TEXT = """iPhone 影片轉檔工具 {version}
 完整說明：{cli}.exe --help
 
 【注意】
-・請保持整個資料夾完整，不要只把 exe 單獨複製出去（_internal 與 ffmpeg 資料夾都是必要的）。
+・請保持整個資料夾完整，不要只把 exe 單獨複製出去（_internal、mpv 與 ffmpeg 資料夾都是必要的）。
 ・第一次執行時 Windows 可能顯示「Windows 已保護您的電腦」，按「其他資訊」→「仍要執行」即可。
-・ffmpeg 資料夾裡的 ffmpeg 依 GPL 授權散布，授權條款見 ffmpeg 資料夾內的 LICENSE，
-  原始碼可在 https://ffmpeg.org/download.html 取得。
+・影片畫面一片黑時，可以先更新顯示卡驅動程式。
+・ffmpeg 與 mpv 資料夾裡的程式依 GPL 授權散布，授權條款見各資料夾內的說明，
+  原始碼可在 https://ffmpeg.org/download.html 與 https://github.com/mpv-player/mpv 取得。
 """
 
 
@@ -128,15 +144,19 @@ def _download(url: str, dest: Path) -> None:
                 next_report += 0.2
 
 
-def _btbn_release_url() -> str:
-    """從 GitHub 查出 BtbN 最新穩定版（例如 n8.0）的 win64 GPL shared 下載網址。"""
+def _github_release_assets(api_url: str) -> List[dict]:
     headers = {"User-Agent": "iphone-video-converter-build", "Accept": "application/vnd.github+json"}
     token = os.environ.get("GITHUB_TOKEN")
     if token:  # 在 GitHub Actions 上避免 API 次數限制
         headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(BTBN_RELEASE_API, headers=headers)
+    request = urllib.request.Request(api_url, headers=headers)
     with urllib.request.urlopen(request, timeout=30) as resp:
-        assets = json.load(resp).get("assets", [])
+        return list(json.load(resp).get("assets", []))
+
+
+def _btbn_release_url() -> str:
+    """從 GitHub 查出 BtbN 最新穩定版（例如 n8.0）的 win64 GPL shared 下載網址。"""
+    assets = _github_release_assets(BTBN_RELEASE_API)
     best: Optional[Tuple[Tuple[int, int], str]] = None
     for asset in assets:
         m = re.fullmatch(r"ffmpeg-n(\d+)\.(\d+)-latest-win64-gpl-shared-\d+\.\d+\.zip", asset.get("name", ""))
@@ -216,6 +236,92 @@ def get_windows_ffmpeg() -> Path:
     raise SystemExit("無法下載 ffmpeg：\n" + "\n".join(errors) + "\n可以手動下載後用 --ffmpeg-dir 指定。")
 
 
+def _extract_from_7z(archive: Path, member: str, dest_dir: Path) -> Path:
+    """從 .7z 取出指定檔名的檔案。先用 py7zr，不行再用 7-Zip（GitHub 的 Windows 環境內建）。"""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    errors: List[str] = []
+    with tempfile.TemporaryDirectory(prefix="mpv-extract-") as tmp:
+        try:
+            import py7zr  # type: ignore[import-not-found]
+
+            with py7zr.SevenZipFile(archive) as z:
+                names = [n for n in z.getnames() if n.replace("\\", "/").split("/")[-1].lower() == member.lower()]
+                if not names:
+                    raise RuntimeError(f"壓縮檔裡沒有 {member}")
+                z.extract(path=tmp, targets=names[:1])
+        except Exception as exc:
+            errors.append(f"py7zr：{exc}")
+            seven = shutil.which("7z") or shutil.which("7za")
+            default = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "7-Zip" / "7z.exe"
+            if not seven and default.exists():
+                seven = str(default)
+            if not seven:
+                raise RuntimeError("無法解壓縮 .7z（" + "；".join(errors) + "），請安裝 py7zr 或 7-Zip")
+            subprocess.run([seven, "e", str(archive), f"-o{tmp}", member, "-r", "-y"],
+                           check=True, capture_output=True)
+        found = [p for p in Path(tmp).rglob("*") if p.name.lower() == member.lower()]
+        if not found:
+            raise RuntimeError(f"解壓縮後找不到 {member}")
+        target = dest_dir / member
+        shutil.copy2(found[0], target)
+        return target
+
+
+def get_windows_mpv() -> Path:
+    """下載（或使用已快取的）Windows 版 libmpv，回傳含 libmpv-2.dll 的資料夾。"""
+    cache = BUILD / "mpv-cache"
+    target = cache / "mpv"
+    if (target / MPV_DLL).exists():
+        log(f"使用已下載的 libmpv：{target}")
+        return target
+    cache.mkdir(parents=True, exist_ok=True)
+    errors: List[str] = []
+    for api in MPV_RELEASE_APIS:
+        try:
+            assets = _github_release_assets(api)
+            asset = next((a for a in assets if re.fullmatch(MPV_ASSET_PATTERN, a.get("name", ""))), None)
+            if asset is None:
+                raise RuntimeError("最新版裡找不到 x86_64 的 mpv-dev 檔案")
+            url = asset["browser_download_url"]
+            archive = cache / asset["name"]
+            log(f"下載 libmpv：{url}")
+            _download(url, archive)
+            if target.exists():
+                shutil.rmtree(target)
+            dll = _extract_from_7z(archive, MPV_DLL, target)
+            archive.unlink()
+            note(f"libmpv 來源：{url}")
+            note(f"libmpv 大小：{dll.stat().st_size / 1e6:.0f} MB")
+            return target
+        except Exception as exc:
+            errors.append(f"{api}：{exc}")
+            note(f"libmpv 來源無法使用：{api}（{exc}）")
+            shutil.rmtree(target, ignore_errors=True)
+    raise SystemExit("無法下載 libmpv：\n" + "\n".join(errors) + "\n可以手動下載後用 --mpv-dir 指定。")
+
+
+def prepare_mpv(args: argparse.Namespace) -> Optional[Path]:
+    """回傳要放進程式資料夾的 libmpv 資料夾，不放就回傳 None（會改用系統上安裝的 libmpv）。"""
+    if args.no_mpv:
+        return None
+    if args.mpv_dir:
+        src = Path(args.mpv_dir).resolve()
+        dlls = [p for p in src.iterdir() if p.name.lower() in ("libmpv-2.dll", "mpv-2.dll", "mpv-1.dll")]
+        if not dlls:
+            raise SystemExit(f"{src} 裡找不到 libmpv-2.dll")
+        target = BUILD / "mpv-custom"
+        if target.exists():
+            shutil.rmtree(target)
+        target.mkdir(parents=True)
+        for dll in dlls:
+            shutil.copy2(dll, target / dll.name)
+        return target
+    if IS_WINDOWS:
+        return get_windows_mpv()
+    log("注意：非 Windows 環境預設不放入 libmpv（會使用系統上安裝的 libmpv）。")
+    return None
+
+
 def prepare_ffmpeg(args: argparse.Namespace) -> Optional[Path]:
     """回傳要放進程式資料夾的 ffmpeg 資料夾（含 bin/），不放就回傳 None。"""
     if args.no_ffmpeg:
@@ -271,7 +377,9 @@ def check_ffmpeg(ffmpeg_dir: Path) -> None:
 
 def run_pyinstaller() -> Path:
     if importlib.util.find_spec("PyInstaller") is None:
-        raise SystemExit("尚未安裝 PyInstaller，請先執行：py -3 -m pip install pyinstaller tkinterdnd2")
+        raise SystemExit("尚未安裝 PyInstaller，請先執行：py -3 -m pip install pyinstaller tkinterdnd2 mpv py7zr")
+    if importlib.util.find_spec("mpv") is None:
+        raise SystemExit("尚未安裝 python-mpv（播放器需要），請先執行：py -3 -m pip install mpv")
     if importlib.util.find_spec("tkinterdnd2") is None:
         log("注意：沒有安裝 tkinterdnd2，打包出來的程式不能把檔案拖進視窗（拖到 exe 上仍可以）。")
 
@@ -281,20 +389,28 @@ def run_pyinstaller() -> Path:
     log("執行 PyInstaller…")
     subprocess.run(cmd, check=True, env=env, cwd=str(ROOT))
     app_dir = DIST / APP_DIR_NAME
-    for name in (GUI_NAME, CLI_NAME):
+    for name in (PLAYER_NAME, GUI_NAME, CLI_NAME):
         if not (app_dir / (name + EXE_SUFFIX)).exists():
             raise SystemExit(f"打包失敗：找不到 {name}{EXE_SUFFIX}")
     return app_dir
 
 
-def finish_app_dir(app_dir: Path, ffmpeg_dir: Optional[Path]) -> None:
+def finish_app_dir(app_dir: Path, ffmpeg_dir: Optional[Path], mpv_dir: Optional[Path]) -> None:
     if ffmpeg_dir is not None:
         target = app_dir / "ffmpeg"
         if target.exists():
             shutil.rmtree(target)
         shutil.copytree(ffmpeg_dir, target)
         note(f"ffmpeg 大小：{folder_size(target) / 1e6:.0f} MB")
-    text = USAGE_TEXT.format(version=__version__, gui=GUI_NAME, cli=CLI_NAME)
+    if mpv_dir is not None:
+        target = app_dir / "mpv"
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.copytree(mpv_dir, target)
+        with open(target / "README.txt", "w", encoding="utf-8-sig", newline="\r\n") as f:
+            f.write("libmpv（mpv 播放核心）依 GPL 授權散布。\n"
+                    "授權條款與原始碼：https://github.com/mpv-player/mpv\n")
+    text = USAGE_TEXT.format(version=__version__, player=PLAYER_NAME, gui=GUI_NAME, cli=CLI_NAME)
     with open(app_dir / "使用說明.txt", "w", encoding="utf-8-sig", newline="\r\n") as f:
         f.write(text)
 
@@ -315,7 +431,7 @@ def folder_size(path: Path) -> int:
 # ---------------------------------------------------------------- 打包後自我測試
 
 def smoke_test(app_dir: Path, bundled: bool) -> None:
-    """實際執行打包好的兩個執行檔，轉一支模擬 iPhone HDR 影片。"""
+    """實際執行打包好的三個執行檔：轉檔、開轉檔視窗、播放一支模擬 iPhone HDR 影片。"""
     log("\n=== 打包後測試 ===")
     cli = app_dir / (CLI_NAME + EXE_SUFFIX)
     gui = app_dir / (GUI_NAME + EXE_SUFFIX)
@@ -335,8 +451,8 @@ def smoke_test(app_dir: Path, bundled: bool) -> None:
         src.parent.mkdir()
         subprocess.run([
             str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y",
-            "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=2",
-            "-f", "lavfi", "-i", "sine=d=2", "-vf", "format=yuv420p10le",
+            "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=6",
+            "-f", "lavfi", "-i", "sine=d=6", "-vf", "format=yuv420p10le",
             "-c:v", "libx265", "-x265-params",
             "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:log-level=error",
             "-tag:v", "hvc1", "-c:a", "aac", "-shortest",
@@ -377,6 +493,35 @@ def smoke_test(app_dir: Path, bundled: bool) -> None:
             problems = [e for e in expected if e not in text]
             if problems:
                 raise SystemExit(f"視窗版自我檢查失敗，缺少：{problems}")
+
+            # 播放器：實際播放直拍 HDR 影片，確認畫面有畫出來、全螢幕與轉檔視窗都能開
+            player = app_dir / (PLAYER_NAME + EXE_SUFFIX)
+            report = tmp_path / "player_report.txt"
+            env = dict(os.environ, IPHONE_CONVERTER_SMOKE_TEST=str(report))
+            portrait = tmp_path / "影片" / "IMG_0002.MOV"
+            subprocess.run([str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y", "-display_rotation", "90",
+                            "-i", str(src), "-c", "copy", "-f", "mov", str(portrait)], check=True, **run_kw)
+            started = time.monotonic()
+            subprocess.run([str(player), str(portrait)], env=env, cwd=str(tmp_path), timeout=180)
+            text = report.read_text(encoding="utf-8") if report.exists() else ""
+            note(f"[4] {PLAYER_NAME}（{time.monotonic() - started:.1f} 秒）→")
+            for line in text.strip().splitlines():
+                note("    " + line)
+            values = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+            problems = [f"{k}={v}" for k, v in (("player_ok", "True"), ("playing", "True"), ("gamma", "hlg"),
+                                                  ("fullscreen_toggle", "ok"), ("converter_window", "ok"))
+                        if values.get(k) != v]
+            if "直式" not in values.get("info", ""):
+                problems.append("info 應標示直式")
+            try:
+                if float(values.get("brightness", "0")) <= 10:
+                    problems.append("畫面是黑的")
+            except ValueError:
+                problems.append("無法讀取畫面亮度")
+            if bundled and values.get("converter_ffmpeg", "") != str(ffmpeg_bin / ("ffmpeg" + EXE_SUFFIX)):
+                problems.append("轉檔視窗沒有使用程式資料夾裡的 ffmpeg")
+            if problems:
+                raise SystemExit(f"播放器自我檢查失敗：{problems}")
     note("打包後測試全部通過")
 
 
@@ -391,13 +536,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="把 iPhone 影片轉檔工具打包成執行檔（含 ffmpeg）")
     parser.add_argument("--ffmpeg-dir", help="使用這個資料夾裡的 ffmpeg / ffprobe，不自動下載")
     parser.add_argument("--no-ffmpeg", action="store_true", help="不要放入 ffmpeg（使用者需自行安裝）")
+    parser.add_argument("--mpv-dir", help="使用這個資料夾裡的 libmpv-2.dll，不自動下載")
+    parser.add_argument("--no-mpv", action="store_true", help="不要放入 libmpv（播放器會改用系統上的 libmpv）")
     parser.add_argument("--smoke-test", action="store_true", help="打包後實際執行 exe 轉一支測試影片")
     args = parser.parse_args(argv)
 
-    log(f"iPhone 影片轉檔工具 {__version__}：打包 {platform_tag()} 版本")
+    log(f"iPhone 影片播放器與轉檔工具 {__version__}：打包 {platform_tag()} 版本")
     ffmpeg_dir = prepare_ffmpeg(args)
+    mpv_dir = prepare_mpv(args)
     app_dir = run_pyinstaller()
-    finish_app_dir(app_dir, ffmpeg_dir)
+    finish_app_dir(app_dir, ffmpeg_dir, mpv_dir)
     zip_path = make_zip(app_dir)
     if args.smoke_test:
         smoke_test(app_dir, bundled=ffmpeg_dir is not None)
@@ -405,7 +553,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     log("\n完成！")
     note(f"程式資料夾：{app_dir}（{folder_size(app_dir) / 1e6:.0f} MB）")
     note(f"分享用 zip：{zip_path.name}（{zip_path.stat().st_size / 1e6:.0f} MB）")
-    log(f"  執行：雙擊 {GUI_NAME}{EXE_SUFFIX}")
+    log(f"  執行：雙擊 {PLAYER_NAME}{EXE_SUFFIX}（播放）或 {GUI_NAME}{EXE_SUFFIX}（轉檔）")
     return 0
 
 

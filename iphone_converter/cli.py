@@ -43,8 +43,11 @@ EXAMPLES = """範例：
   python -m iphone_converter IMG_0001.MOV --mode remux
       不重新編碼，只把 .MOV 換成 .MP4（最快，但影像仍是 HEVC）
 
+  python -m iphone_converter --player IMG_0001.MOV
+      用內建播放器直接播放（不用轉檔）
+
   python -m iphone_converter
-      不帶參數：開啟視窗版
+      不帶參數：開啟轉檔視窗
 """
 
 
@@ -72,7 +75,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-recursive", action="store_true", help="資料夾只找第一層，不找子資料夾")
     p.add_argument("-n", "--dry-run", action="store_true", help="只列出會怎麼轉、ffmpeg 指令，不實際轉檔")
     p.add_argument("--ffmpeg", metavar="路徑", help="指定 ffmpeg 執行檔（或所在資料夾）")
-    p.add_argument("--gui", action="store_true", help="開啟視窗版")
+    p.add_argument("--gui", action="store_true", help="開啟轉檔視窗")
+    p.add_argument("--player", action="store_true", help="開啟影片播放器（後面可接要播放的影片）")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return p
 
@@ -131,6 +135,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     _setup_console()
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.player:
+        try:
+            from .player import main as player_main
+        except ImportError as exc:
+            print(f"無法開啟播放器（{exc}）。", file=sys.stderr)
+            return 2
+        return player_main(args.inputs)
 
     if args.gui or not args.inputs:
         try:

@@ -1,7 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
-# PyInstaller 設定：產生兩個共用同一份程式庫的執行檔
-#   iPhone影片轉檔.exe   視窗版（沒有黑色命令視窗）
-#   iphone-convert.exe   命令列版
+# PyInstaller 設定：產生三個共用同一份程式庫的執行檔
+#   iPhone影片播放器.exe  播放器（直接播放 HEVC / HDR 影片，也能開啟轉檔視窗）
+#   iPhone影片轉檔.exe    轉檔視窗
+#   iphone-convert.exe    命令列版
 # 請用 packaging/build_exe.py 打包，它會順便放入 ffmpeg 並壓成 zip。
 
 import sys
@@ -12,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 from iphone_converter import __version__  # noqa: E402
 
 APP_DIR_NAME = "iPhoneVideoConverter"
+PLAYER_NAME = "iPhone影片播放器"
 GUI_NAME = "iPhone影片轉檔"
 CLI_NAME = "iphone-convert"
 IS_WINDOWS = sys.platform.startswith("win")
@@ -33,7 +35,7 @@ def version_file(exe_name, description):
       StringStruct('FileVersion', '{__version__}'),
       StringStruct('InternalName', '{exe_name}'),
       StringStruct('OriginalFilename', '{exe_name}.exe'),
-      StringStruct('ProductName', 'iPhone 影片轉檔工具'),
+      StringStruct('ProductName', 'iPhone 影片播放器與轉檔工具'),
       StringStruct('ProductVersion', '{__version__}')])]),
     VarFileInfo([VarStruct('Translation', [1028, 1200])])
   ]
@@ -54,8 +56,21 @@ def analysis(script):
     )
 
 
+player_a = analysis("player_entry.py")
 gui_a = analysis("gui_entry.py")
 cli_a = analysis("cli_entry.py")
+
+player_exe = EXE(  # noqa: F821
+    PYZ(player_a.pure),  # noqa: F821
+    player_a.scripts,
+    [],
+    exclude_binaries=True,
+    name=PLAYER_NAME,
+    console=False,
+    icon=ICON,
+    version=version_file(PLAYER_NAME, "iPhone 影片播放器"),
+    upx=False,
+)
 
 gui_exe = EXE(  # noqa: F821
     PYZ(gui_a.pure),  # noqa: F821
@@ -81,6 +96,7 @@ cli_exe = EXE(  # noqa: F821
 )
 
 COLLECT(  # noqa: F821
+    player_exe, player_a.binaries, player_a.datas,
     gui_exe, gui_a.binaries, gui_a.datas,
     cli_exe, cli_a.binaries, cli_a.datas,
     name=APP_DIR_NAME,
